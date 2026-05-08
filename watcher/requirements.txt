@@ -1,4 +1,4 @@
-requests==2.31.0
+requests==2.33.0
 watchdog==2.3.1
 pystray==0.19.5
 Pillow==9.5.0; python_version < "3.8"
