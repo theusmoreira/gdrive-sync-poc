@@ -24,6 +24,13 @@ import requests
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+
 # ── Configuração ───────────────────────────────────────────────────────────────
 
 API_URL       = os.getenv("API_URL",       "http://api:8000")
@@ -38,6 +45,20 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger(__name__)
+
+# ── OpenTelemetry ──────────────────────────────────────────────────────────────
+
+_otel_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://jaeger:4318")
+_provider = TracerProvider(resource=Resource.create({
+    "service.name": "gdrive-watcher",
+    "service.version": "0.1.0",
+}))
+_provider.add_span_processor(
+    BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{_otel_endpoint}/v1/traces"))
+)
+trace.set_tracer_provider(_provider)
+RequestsInstrumentor().instrument()
+tracer = trace.get_tracer("gdrive-watcher")
 
 # Guarda timestamp da última sincronização para o polling
 _last_sync = datetime.now(timezone.utc)
@@ -133,47 +154,59 @@ def upload_file(path: Path) -> None:
         log.info(f"Ignorando arquivo vazio: {path.name}")
         return
 
-    parent_id = get_or_create_folder(path.parent)
-    log.info(f"Iniciando upload: {path.name} ({size / 1024:.1f} KB)")
+    with tracer.start_as_current_span("file.upload") as span:
+        span.set_attribute("file.name", path.name)
+        span.set_attribute("file.size_bytes", size)
+        span.set_attribute("file.mime_type", _guess_mime(path))
+        try:
+            rel = str(path.relative_to(WATCH_DIR))
+        except ValueError:
+            rel = path.name
+        span.set_attribute("file.relative_path", rel)
 
-    # Passo 1: iniciar — API retorna URLs pré-assinadas
-    resp = requests.post(f"{API_URL}/files/init?internal=true", json={
-        "name":             path.name,
-        "size_bytes":       size,
-        "mime_type":        _guess_mime(path),
-        "parent_folder_id": parent_id,
-    })
-    resp.raise_for_status()
-    data = resp.json()
+        parent_id = get_or_create_folder(path.parent)
+        log.info(f"Iniciando upload: {path.name} ({size / 1024:.1f} KB)")
 
-    file_id      = data["file_id"]
-    total_chunks = data["total_chunks"]
-    chunk_urls   = {c["chunk_index"]: c["upload_url"] for c in data["chunk_urls"]}
+        # Passo 1: iniciar — API retorna URLs pré-assinadas
+        resp = requests.post(f"{API_URL}/files/init?internal=true", json={
+            "name":             path.name,
+            "size_bytes":       size,
+            "mime_type":        _guess_mime(path),
+            "parent_folder_id": parent_id,
+        })
+        resp.raise_for_status()
+        data = resp.json()
 
-    log.info(f"  file_id={file_id}, chunks={total_chunks}")
+        file_id      = data["file_id"]
+        total_chunks = data["total_chunks"]
+        chunk_urls   = {c["chunk_index"]: c["upload_url"] for c in data["chunk_urls"]}
 
-    # Passo 2 + 3: para cada chunk, faz PUT na URL pré-assinada e confirma
-    with open(path, "rb") as f:
-        for i in range(total_chunks):
-            chunk_data = f.read(CHUNK_SIZE)
-            if not chunk_data:
-                break
+        span.set_attribute("upload.file_id", file_id)
+        span.set_attribute("upload.total_chunks", total_chunks)
+        log.info(f"  file_id={file_id}, chunks={total_chunks}")
 
-            # PUT direto no MinIO (não passa pelo servidor da API)
-            put_resp = requests.put(chunk_urls[i], data=chunk_data)
-            put_resp.raise_for_status()
+        # Passo 2 + 3: para cada chunk, faz PUT na URL pré-assinada e confirma
+        with open(path, "rb") as f:
+            for i in range(total_chunks):
+                chunk_data = f.read(CHUNK_SIZE)
+                if not chunk_data:
+                    break
 
-            # Confirma na API que o chunk chegou
-            requests.post(
-                f"{API_URL}/files/{file_id}/chunk/{i}/confirm"
-            ).raise_for_status()
+                # PUT direto no MinIO (não passa pelo servidor da API)
+                put_resp = requests.put(chunk_urls[i], data=chunk_data)
+                put_resp.raise_for_status()
 
-            log.info(f"  chunk {i+1}/{total_chunks} ✓")
+                # Confirma na API que o chunk chegou
+                requests.post(
+                    f"{API_URL}/files/{file_id}/chunk/{i}/confirm"
+                ).raise_for_status()
 
-    # Passo 4: finalizar — API monta o arquivo
-    complete = requests.post(f"{API_URL}/files/{file_id}/complete")
-    complete.raise_for_status()
-    log.info(f"Upload completo: {path.name} → file_id={file_id}")
+                log.info(f"  chunk {i+1}/{total_chunks} ✓")
+
+        # Passo 4: finalizar — API monta o arquivo
+        complete = requests.post(f"{API_URL}/files/{file_id}/complete")
+        complete.raise_for_status()
+        log.info(f"Upload completo: {path.name} → file_id={file_id}")
 
 
 def upload_with_resume(path: Path) -> None:
@@ -242,25 +275,30 @@ def poll_remote_changes() -> None:
     para notificação em tempo real sem polling.
     """
     global _last_sync
-    try:
-        since = _last_sync.isoformat()
-        resp  = requests.get(f"{API_URL}/files/changes/since", params={"since": since})
-        resp.raise_for_status()
-        changes = resp.json()
+    with tracer.start_as_current_span("sync.poll") as span:
+        span.set_attribute("sync.since", _last_sync.isoformat())
+        try:
+            since = _last_sync.isoformat()
+            resp  = requests.get(f"{API_URL}/files/changes/since", params={"since": since})
+            resp.raise_for_status()
+            changes = resp.json()
 
-        if changes:
-            log.info(f"Polling: {len(changes)} arquivo(s) novo(s)/modificado(s) no servidor")
-            for f in changes:
-                log.info(f"  ← {f['name']} ({f['size_bytes']} bytes) — download_url disponível")
-                # Aqui você faria o download para a pasta local
-                # download_file(f["download_url"], Path(WATCH_DIR) / f["name"])
-        else:
-            log.debug("Polling: sem mudanças remotas.")
+            span.set_attribute("sync.changes_found", len(changes))
 
-        _last_sync = datetime.now(timezone.utc)
+            if changes:
+                log.info(f"Polling: {len(changes)} arquivo(s) novo(s)/modificado(s) no servidor")
+                for f in changes:
+                    log.info(f"  ← {f['name']} ({f['size_bytes']} bytes) — download_url disponível")
+                    # Aqui você faria o download para a pasta local
+                    # download_file(f["download_url"], Path(WATCH_DIR) / f["name"])
+            else:
+                log.debug("Polling: sem mudanças remotas.")
 
-    except requests.RequestException as e:
-        log.warning(f"Polling falhou: {e}")
+            _last_sync = datetime.now(timezone.utc)
+
+        except requests.RequestException as e:
+            span.record_exception(e)
+            log.warning(f"Polling falhou: {e}")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────

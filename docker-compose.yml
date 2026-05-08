@@ -68,6 +68,7 @@ services:
       MINIO_SECRET_KEY: minioadmin
       MINIO_BUCKET: gdrive-mvp
       DATABASE_URL: postgresql://gdrive:gdrive@postgres:5432/gdrive
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     volumes:
       - ./api:/app   # hot-reload em desenvolvimento
     depends_on:
@@ -75,6 +76,8 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      jaeger:
+        condition: service_started
 
   # ── Cliente web ───────────────────────────────────────────────────────────
   client:
@@ -88,6 +91,21 @@ services:
       - api
 
   # ── Watcher: monitora pasta local e sincroniza ─────────────────────────────
+
+  # ── Jaeger: tracing distribuído (UI em http://localhost:16686) ─────────────
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: gdrive_jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      # Permite que o browser envie spans direto para a porta 4318
+      COLLECTOR_OTLP_HTTP_CORS_ALLOWED_ORIGINS: "*"
+      COLLECTOR_OTLP_HTTP_CORS_ALLOWED_HEADERS: "*"
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4317:4317"    # OTLP gRPC  (API e watcher usam internamente)
+      - "4318:4318"    # OTLP HTTP  (browser e watcher via HTTP)
+
 volumes:
   minio_data:
   postgres_data:

@@ -52,6 +52,12 @@ try:
     from watchdog.events import FileSystemEventHandler
     import pystray
     from PIL import Image, ImageDraw
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.requests import RequestsInstrumentor
 except Exception as e:
     _write_bootstrap_crash("third-party imports", e)
     raise
@@ -59,6 +65,23 @@ except Exception as e:
 if sys.platform == "win32":
     import winreg
     import ctypes
+
+# ── OpenTelemetry ──────────────────────────────────────────────────────────────
+
+def _init_tracer() -> otel_trace.Tracer:
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+    provider = TracerProvider(resource=Resource.create({
+        "service.name": "gdrive-sync-app",
+        "service.version": "0.1.0",
+    }))
+    provider.add_span_processor(
+        BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{endpoint}/v1/traces"))
+    )
+    otel_trace.set_tracer_provider(provider)
+    RequestsInstrumentor().instrument()
+    return otel_trace.get_tracer("gdrive-sync-app")
+
+_tracer = _init_tracer()
 
 # ── Constantes ─────────────────────────────────────────────────────────────────
 
@@ -543,61 +566,72 @@ class SyncEngine:
             self.log.info(f"Hash inalterado, upload ignorado: {path.name}")
             return
 
-        self.state.set_status(SyncStatus.SYNCING)
-        parent_id = self.get_or_create_folder(path.parent)
+        with _tracer.start_as_current_span("file.upload") as span:
+            span.set_attribute("file.name", path.name)
+            span.set_attribute("file.size_bytes", size)
+            span.set_attribute("file.mime_type", _guess_mime(path))
 
-        r = requests.post(
-            f"{self._api}/files/init",
-            json={
-                "name":             path.name,
-                "size_bytes":       size,
-                "mime_type":        _guess_mime(path),
-                "parent_folder_id": parent_id,
-            },
-            timeout=15,
-        )
-        r.raise_for_status()
-        data       = r.json()
-        fid        = data["file_id"]
-        n_chunks   = data["total_chunks"]
-        urls       = {c["chunk_index"]: c["upload_url"] for c in data["chunk_urls"]}
+            self.state.set_status(SyncStatus.SYNCING)
+            parent_id = self.get_or_create_folder(path.parent)
 
-        self.log.info(f"Upload: {path.name} ({size/1024:.1f} KB, {n_chunks} chunk(s))")
+            r = requests.post(
+                f"{self._api}/files/init",
+                json={
+                    "name":             path.name,
+                    "size_bytes":       size,
+                    "mime_type":        _guess_mime(path),
+                    "parent_folder_id": parent_id,
+                },
+                timeout=15,
+            )
+            r.raise_for_status()
+            data       = r.json()
+            fid        = data["file_id"]
+            n_chunks   = data["total_chunks"]
+            urls       = {c["chunk_index"]: c["upload_url"] for c in data["chunk_urls"]}
 
-        with open(path, "rb") as f:
-            for i in range(n_chunks):
-                if not self._running:
-                    return
-                chunk = f.read(self._chunk)
-                if not chunk:
-                    break
-                requests.put(urls[i], data=chunk, timeout=120).raise_for_status()
-                requests.post(f"{self._api}/files/{fid}/chunk/{i}/confirm", timeout=10).raise_for_status()
-                self.log.info(f"  chunk {i+1}/{n_chunks} ✓")
+            span.set_attribute("upload.file_id", fid)
+            span.set_attribute("upload.total_chunks", n_chunks)
+            self.log.info(f"Upload: {path.name} ({size/1024:.1f} KB, {n_chunks} chunk(s))")
 
-        requests.post(f"{self._api}/files/{fid}/complete", timeout=15).raise_for_status()
-        self._hash_store.upsert(path_key, current_hash, size, mtime_ns)
-        self.state.files_sent += 1
-        self.state.set_status(SyncStatus.SYNCED)
-        self.log.info(f"Upload completo: {path.name}")
+            with open(path, "rb") as f:
+                for i in range(n_chunks):
+                    if not self._running:
+                        return
+                    chunk = f.read(self._chunk)
+                    if not chunk:
+                        break
+                    requests.put(urls[i], data=chunk, timeout=120).raise_for_status()
+                    requests.post(f"{self._api}/files/{fid}/chunk/{i}/confirm", timeout=10).raise_for_status()
+                    self.log.info(f"  chunk {i+1}/{n_chunks} ✓")
+
+            requests.post(f"{self._api}/files/{fid}/complete", timeout=15).raise_for_status()
+            self._hash_store.upsert(path_key, current_hash, size, mtime_ns)
+            self.state.files_sent += 1
+            self.state.set_status(SyncStatus.SYNCED)
+            self.log.info(f"Upload completo: {path.name}")
 
     # ── Polling de mudanças remotas ───────────────────────────────────────────
 
     def _poll(self):
-        try:
-            r = requests.get(
-                f"{self._api}/files/changes/since",
-                params={"since": self._last_sync.isoformat()},
-                timeout=10,
-            )
-            r.raise_for_status()
-            changes = r.json()
-            if changes:
-                self.log.info(f"Polling: {len(changes)} mudança(s) remota(s)")
-            self._last_sync = datetime.now(timezone.utc)
-        except Exception as e:
-            self.log.warning(f"Polling falhou: {e}")
-            self.state.set_status(SyncStatus.OFFLINE)
+        with _tracer.start_as_current_span("sync.poll") as span:
+            span.set_attribute("sync.since", self._last_sync.isoformat())
+            try:
+                r = requests.get(
+                    f"{self._api}/files/changes/since",
+                    params={"since": self._last_sync.isoformat()},
+                    timeout=10,
+                )
+                r.raise_for_status()
+                changes = r.json()
+                span.set_attribute("sync.changes_found", len(changes))
+                if changes:
+                    self.log.info(f"Polling: {len(changes)} mudança(s) remota(s)")
+                self._last_sync = datetime.now(timezone.utc)
+            except Exception as e:
+                span.record_exception(e)
+                self.log.warning(f"Polling falhou: {e}")
+                self.state.set_status(SyncStatus.OFFLINE)
 
 
 class _SyncHandler(FileSystemEventHandler):

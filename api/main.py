@@ -25,6 +25,14 @@ from fastapi.middleware.cors import CORSMiddleware
 import storage
 from models import FileRecord, UploadChunk, UploadStatus
 
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+
 # ── Setup ──────────────────────────────────────────────────────────────────────
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://gdrive:gdrive@postgres:5432/gdrive")
@@ -32,11 +40,26 @@ CHUNK_SIZE   = 5 * 1024 * 1024  # 5 MB por chunk (padrão)
 
 engine = create_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
 
+# ── OpenTelemetry ──────────────────────────────────────────────────────────────
+
+_otel_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://jaeger:4318")
+_provider = TracerProvider(resource=Resource.create({
+    "service.name": "gdrive-api",
+    "service.version": "0.1.0",
+}))
+_provider.add_span_processor(
+    BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{_otel_endpoint}/v1/traces"))
+)
+trace.set_tracer_provider(_provider)
+tracer = trace.get_tracer("gdrive-api")
+
 app = FastAPI(
     title="Google Drive MVP",
     description="Sistema de armazenamento local aplicando conceitos de System Design",
     version="0.1.0",
 )
+
+FastAPIInstrumentor.instrument_app(app)
 
 
 app.add_middleware(
@@ -50,6 +73,7 @@ app.add_middleware(
 @app.on_event("startup")
 def on_startup():
     SQLModel.metadata.create_all(engine)
+    SQLAlchemyInstrumentor().instrument(engine=engine)
     storage.ensure_bucket()
     print("[api] Pronto! Acesse /docs para ver a API.")
 
@@ -113,42 +137,50 @@ def init_upload(req: InitUploadRequest, session: Session = Depends(get_session),
     para cada um. O cliente faz upload de cada chunk DIRETAMENTE no MinIO.
     O servidor não toca nos bytes — apenas nos metadados.
     """
-    total_chunks = max(1, math.ceil(req.size_bytes / CHUNK_SIZE))
-    file_uuid    = str(uuid.uuid4())
-    s3_base_key  = f"uploads/{file_uuid}"
-    final_key    = f"files/{file_uuid}/{req.name}"
+    with tracer.start_as_current_span("upload.init") as span:
+        span.set_attribute("file.name", req.name)
+        span.set_attribute("file.size_bytes", req.size_bytes)
+        span.set_attribute("file.mime_type", req.mime_type)
 
-    # Persiste metadados
-    file_record = FileRecord(
-        name=req.name,
-        size_bytes=req.size_bytes,
-        mime_type=req.mime_type,
-        parent_folder_id=req.parent_folder_id,
-        s3_key=final_key,
-        total_chunks=total_chunks,
-        status=UploadStatus.pending,
-    )
-    session.add(file_record)
-    session.commit()
-    session.refresh(file_record)
+        total_chunks = max(1, math.ceil(req.size_bytes / CHUNK_SIZE))
+        file_uuid    = str(uuid.uuid4())
+        s3_base_key  = f"uploads/{file_uuid}"
+        final_key    = f"files/{file_uuid}/{req.name}"
 
-    # Cria registro de cada chunk e gera URL pré-assinada
-    chunk_urls = []
-    for i in range(total_chunks):
-        chunk_key = f"{s3_base_key}/chunk_{i:04d}"
-        chunk = UploadChunk(file_id=file_record.id, chunk_index=i)
-        session.add(chunk)
-        url = storage.generate_presigned_upload_url(chunk_key, expires_minutes=60, internal=internal)
-        chunk_urls.append(ChunkURL(chunk_index=i, upload_url=url))
+        # Persiste metadados
+        file_record = FileRecord(
+            name=req.name,
+            size_bytes=req.size_bytes,
+            mime_type=req.mime_type,
+            parent_folder_id=req.parent_folder_id,
+            s3_key=final_key,
+            total_chunks=total_chunks,
+            status=UploadStatus.pending,
+        )
+        session.add(file_record)
+        session.commit()
+        session.refresh(file_record)
 
-    session.commit()
+        # Cria registro de cada chunk e gera URL pré-assinada
+        chunk_urls = []
+        for i in range(total_chunks):
+            chunk_key = f"{s3_base_key}/chunk_{i:04d}"
+            chunk = UploadChunk(file_id=file_record.id, chunk_index=i)
+            session.add(chunk)
+            url = storage.generate_presigned_upload_url(chunk_key, expires_minutes=60, internal=internal)
+            chunk_urls.append(ChunkURL(chunk_index=i, upload_url=url))
 
-    return InitUploadResponse(
-        file_id=file_record.id,
-        s3_key=final_key,
-        total_chunks=total_chunks,
-        chunk_urls=chunk_urls,
-    )
+        session.commit()
+
+        span.set_attribute("upload.file_id", file_record.id)
+        span.set_attribute("upload.total_chunks", total_chunks)
+
+        return InitUploadResponse(
+            file_id=file_record.id,
+            s3_key=final_key,
+            total_chunks=total_chunks,
+            chunk_urls=chunk_urls,
+        )
 
 
 @app.post("/files/{file_id}/chunk/{chunk_index}/confirm", tags=["Upload"])
@@ -194,33 +226,40 @@ def complete_upload(file_id: int, session: Session = Depends(get_session)):
     Verifica se TODOS os chunks foram confirmados antes de montar.
     Se algum faltar, retorna erro com lista dos que faltam (para retomar).
     """
-    file_record = session.get(FileRecord, file_id)
-    if not file_record:
-        raise HTTPException(404, "Arquivo não encontrado")
+    with tracer.start_as_current_span("upload.complete") as span:
+        span.set_attribute("upload.file_id", file_id)
 
-    chunks = session.exec(
-        select(UploadChunk).where(UploadChunk.file_id == file_id)
-    ).all()
+        file_record = session.get(FileRecord, file_id)
+        if not file_record:
+            raise HTTPException(404, "Arquivo não encontrado")
 
-    missing = [c.chunk_index for c in chunks if not c.uploaded]
-    if missing:
-        raise HTTPException(400, {
-            "message": "Upload incompleto — chunks faltando. Reenvie-os.",
-            "missing_chunks": missing,
-        })
+        chunks = session.exec(
+            select(UploadChunk).where(UploadChunk.file_id == file_id)
+        ).all()
 
-    # Monta arquivo final a partir dos chunks (simula CompleteMultipartUpload do S3)
-    file_uuid   = file_record.s3_key.split("/")[1]
-    chunk_keys  = [f"uploads/{file_uuid}/chunk_{i:04d}" for i in range(len(chunks))]
-    storage.compose_chunks(chunk_keys, file_record.s3_key)
+        missing = [c.chunk_index for c in chunks if not c.uploaded]
+        if missing:
+            span.set_attribute("upload.missing_chunks", len(missing))
+            raise HTTPException(400, {
+                "message": "Upload incompleto — chunks faltando. Reenvie-os.",
+                "missing_chunks": missing,
+            })
 
-    file_record.status     = UploadStatus.complete
-    file_record.updated_at = datetime.utcnow()
-    session.add(file_record)
-    session.commit()
-    session.refresh(file_record)
+        # Monta arquivo final a partir dos chunks (simula CompleteMultipartUpload do S3)
+        file_uuid   = file_record.s3_key.split("/")[1]
+        chunk_keys  = [f"uploads/{file_uuid}/chunk_{i:04d}" for i in range(len(chunks))]
+        storage.compose_chunks(chunk_keys, file_record.s3_key)
 
-    return _to_response(file_record, session)
+        file_record.status     = UploadStatus.complete
+        file_record.updated_at = datetime.utcnow()
+        session.add(file_record)
+        session.commit()
+        session.refresh(file_record)
+
+        span.set_attribute("file.name", file_record.name)
+        span.set_attribute("upload.total_chunks", len(chunks))
+
+        return _to_response(file_record, session)
 
 
 @app.get("/files/{file_id}", response_model=FileResponse, tags=["Arquivos"])

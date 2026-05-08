@@ -401,6 +401,14 @@ body {
 .toast.ok   { border-left: 3px solid var(--accent); }
 .toast.err  { border-left: 3px solid var(--danger); }
 </style>
+
+<!-- OpenTelemetry JS SDK via CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/api@1.9.0/build/umd/opentelemetry-api.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/core@1.27.0/build/umd/opentelemetry-core.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/resources@1.27.0/build/umd/opentelemetry-resources.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/sdk-trace-base@1.27.0/build/umd/opentelemetry-sdk-trace-base.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/sdk-trace-web@1.27.0/build/umd/opentelemetry-sdk-trace-web.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opentelemetry/exporter-trace-otlp-http@0.53.0/build/umd/opentelemetry-exporter-trace-otlp-http.js"></script>
 </head>
 <body>
 
@@ -501,6 +509,68 @@ body {
 <div class="toast" id="toast"></div>
 
 <script>
+// ── OpenTelemetry ────────────────────────────────────────────────────────────
+let _otelTracer = null;
+let _otelApi    = null;
+
+(function initOtel() {
+  try {
+    if (typeof opentelemetry === 'undefined') return;
+    const api                                 = opentelemetry.api;
+    const { WebTracerProvider,
+            StackContextManager }             = opentelemetry.sdkTraceWeb;
+    const { BatchSpanProcessor }              = opentelemetry.sdkTraceBase;
+    const { OTLPTraceExporter }               = opentelemetry.exporterTraceOtlpHttp;
+    const { Resource }                        = opentelemetry.resources;
+    const { W3CTraceContextPropagator }       = opentelemetry.core;
+
+    const provider = new WebTracerProvider({
+      resource: new Resource({
+        'service.name':    'gdrive-client',
+        'service.version': '0.1.0',
+      }),
+    });
+    provider.addSpanProcessor(new BatchSpanProcessor(
+      new OTLPTraceExporter({ url: 'http://localhost:4318/v1/traces' })
+    ));
+    provider.register({
+      contextManager: new StackContextManager(),
+      propagator:     new W3CTraceContextPropagator(),
+    });
+
+    _otelTracer = api.trace.getTracer('gdrive-client', '0.1.0');
+    _otelApi    = api;
+  } catch (e) {
+    console.warn('[otel] falha na inicialização:', e);
+  }
+})();
+
+function _otelStart(name, attrs) {
+  if (!_otelTracer) return null;
+  return _otelTracer.startSpan(name, { attributes: attrs });
+}
+
+function _otelEnd(span, err) {
+  if (!span) return;
+  if (err) {
+    span.recordException(err);
+    span.setStatus({ code: _otelApi.SpanStatusCode.ERROR, message: err.message });
+  } else {
+    span.setStatus({ code: _otelApi.SpanStatusCode.OK });
+  }
+  span.end();
+}
+
+// Retorna headers com traceparent injetado (W3C TraceContext) para o span ativo.
+function _otelHeaders(span, base) {
+  const headers = Object.assign({}, base);
+  if (!span || !_otelApi) return headers;
+  const ctx = _otelApi.trace.setSpan(_otelApi.context.active(), span);
+  _otelApi.propagation.inject(ctx, headers, { set: (h, k, v) => { h[k] = v; } });
+  return headers;
+}
+
+// ── Config ────────────────────────────────────────────────────────────────────
 const API = 'http://localhost:8000';
 const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
 
@@ -732,25 +802,32 @@ function handleFiles(files) {
 }
 
 async function uploadFile(file, parentFolderId = null) {
-  const targetFolder = parentFolderId !== undefined ? parentFolderId : currentFolderId();
-  const itemId = 'upload_' + Date.now() + '_' + Math.random().toString(36).slice(2);
-  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const targetFolder  = parentFolderId !== undefined ? parentFolderId : currentFolderId();
+  const itemId        = 'upload_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+  const totalChunks   = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
 
   const queue = document.getElementById('uploadQueue');
-  const card = document.createElement('div');
-  card.className = 'upload-item';
-  card.id = itemId;
-  card.innerHTML = buildCard(file.name, file.size, totalChunks, 0, 'pending');
+  const card  = document.createElement('div');
+  card.className  = 'upload-item';
+  card.id         = itemId;
+  card.innerHTML  = buildCard(file.name, file.size, totalChunks, 0, 'pending');
   queue.insertBefore(card, queue.firstChild);
 
   log(`iniciando upload: ${file.name} (${fmtSize(file.size)}, ${totalChunks} chunk${totalChunks > 1 ? 's' : ''})`, 'info');
 
+  const span = _otelStart('upload.file', {
+    'file.name':            file.name,
+    'file.size_bytes':      file.size,
+    'file.mime_type':       file.type || 'application/octet-stream',
+    'upload.total_chunks':  totalChunks,
+  });
+
   try {
     setCardStatus(itemId, 'uploading', 0, 'iniciando...');
     const initResp = await fetch(`${API}/files/init`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      method:  'POST',
+      headers: _otelHeaders(span, { 'Content-Type': 'application/json' }),
+      body:    JSON.stringify({
         name:             file.name,
         size_bytes:       file.size,
         mime_type:        file.type || 'application/octet-stream',
@@ -759,6 +836,7 @@ async function uploadFile(file, parentFolderId = null) {
     });
     if (!initResp.ok) throw new Error(`init falhou: ${initResp.status}`);
     const { file_id, chunk_urls } = await initResp.json();
+    if (span) span.setAttribute('upload.file_id', file_id);
     log(`file_id=${file_id} · ${totalChunks} presigned URLs geradas`, 'ok');
 
     const urlMap = {};
@@ -772,7 +850,10 @@ async function uploadFile(file, parentFolderId = null) {
       const putResp = await fetch(urlMap[i], { method: 'PUT', body: blob });
       if (!putResp.ok) throw new Error(`PUT chunk ${i} falhou: ${putResp.status}`);
 
-      await fetch(`${API}/files/${file_id}/chunk/${i}/confirm`, { method: 'POST' });
+      await fetch(`${API}/files/${file_id}/chunk/${i}/confirm`, {
+        method:  'POST',
+        headers: _otelHeaders(span),
+      });
 
       const pct = Math.round(((i + 1) / totalChunks) * 100);
       setCardStatus(itemId, 'uploading', pct, `chunk ${i+1}/${totalChunks}`);
@@ -780,7 +861,10 @@ async function uploadFile(file, parentFolderId = null) {
       log(`chunk ${i+1}/${totalChunks} ✓`, 'ok');
     }
 
-    const complResp = await fetch(`${API}/files/${file_id}/complete`, { method: 'POST' });
+    const complResp = await fetch(`${API}/files/${file_id}/complete`, {
+      method:  'POST',
+      headers: _otelHeaders(span),
+    });
     if (!complResp.ok) {
       const err = await complResp.json();
       throw new Error(JSON.stringify(err));
@@ -789,12 +873,14 @@ async function uploadFile(file, parentFolderId = null) {
     setCardStatus(itemId, 'done', 100, 'completo');
     log(`upload completo: ${file.name} → file_id=${file_id}`, 'ok');
     toast(`${file.name} enviado!`);
+    _otelEnd(span);
     setTimeout(refreshFiles, 800);
 
   } catch (e) {
     setCardStatus(itemId, 'error', null, 'erro');
     log(`erro upload ${file.name}: ${e.message}`, 'err');
     toast(`Erro: ${e.message}`, 'err');
+    _otelEnd(span, e);
   }
 }
 
