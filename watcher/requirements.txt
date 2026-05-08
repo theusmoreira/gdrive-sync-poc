@@ -2,5 +2,5 @@ requests==2.31.0
 watchdog==2.3.1
 pystray==0.19.5
 Pillow==9.5.0; python_version < "3.8"
-Pillow==10.4.0; python_version >= "3.8"
+Pillow==12.2.0; python_version >= "3.8"
 pywin32==306; sys_platform == "win32"
