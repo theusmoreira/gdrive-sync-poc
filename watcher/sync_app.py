@@ -16,6 +16,7 @@ import math
 import time
 import sqlite3
 import hashlib
+import traceback
 import queue
 import logging
 import threading
@@ -23,13 +24,37 @@ import webbrowser
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
-import requests
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
-import pystray
-from PIL import Image, ImageDraw
+_APP_DIR = Path.home() / ".gdrive"
+_BOOTSTRAP_CRASH_PATH = _APP_DIR / "crash.log"
+
+
+def _write_bootstrap_crash(stage: str, exc: Exception):
+    try:
+        _APP_DIR.mkdir(parents=True, exist_ok=True)
+        with open(_BOOTSTRAP_CRASH_PATH, "a", encoding="utf-8") as f:
+            f.write("\n" + "=" * 80 + "\n")
+            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"Bootstrap failure at: {stage}\n")
+            f.write(f"Python: {sys.version}\n")
+            f.write(f"Executable: {sys.executable}\n")
+            f.write(f"Frozen: {getattr(sys, 'frozen', False)}\n")
+            f.write("Traceback:\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    except Exception:
+        pass
+
+
+try:
+    import requests
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler
+    import pystray
+    from PIL import Image, ImageDraw
+except Exception as e:
+    _write_bootstrap_crash("third-party imports", e)
+    raise
 
 if sys.platform == "win32":
     import winreg
@@ -38,9 +63,10 @@ if sys.platform == "win32":
 # ── Constantes ─────────────────────────────────────────────────────────────────
 
 APP_NAME    = "GDrive Sync"
-CONFIG_PATH = Path.home() / ".gdrive" / "config.json"
-LOG_PATH    = Path.home() / ".gdrive" / "sync.log"
-HASH_DB_PATH = Path.home() / ".gdrive" / "sync_state.db"
+CONFIG_PATH = _APP_DIR / "config.json"
+LOG_PATH    = _APP_DIR / "sync.log"
+CRASH_LOG_PATH = _APP_DIR / "crash.log"
+HASH_DB_PATH = _APP_DIR / "sync_state.db"
 
 DEFAULT_CONFIG = {
     "api_url":             "http://localhost:8000",
@@ -59,6 +85,38 @@ class SyncStatus(Enum):
     ERROR   = "Erro"
     PAUSED  = "Pausado"
     OFFLINE = "Sem conexão"
+
+
+def _write_crash_log(exc_type, exc_value, exc_tb):
+    try:
+        CRASH_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("\n" + "=" * 80 + "\n")
+            f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("Unhandled exception:\n")
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+    except Exception:
+        # Evita loop de falha no próprio logger de crash.
+        pass
+
+
+def _install_crash_handlers():
+    def _main_hook(exc_type, exc_value, exc_tb):
+        _write_crash_log(exc_type, exc_value, exc_tb)
+        try:
+            logging.getLogger("crash").critical(
+                "Unhandled exception",
+                exc_info=(exc_type, exc_value, exc_tb),
+            )
+        except Exception:
+            pass
+
+    def _thread_hook(args):
+        _main_hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = _main_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
 
 
 class HashStore:
@@ -80,7 +138,7 @@ class HashStore:
         )
         self._conn.commit()
 
-    def get(self, path_key: str) -> Optional[tuple[str, int, int]]:
+    def get(self, path_key: str) -> Optional[Tuple[str, int, int]]:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT sha256, size_bytes, mtime_ns FROM file_hashes WHERE path_key = ?",
@@ -249,7 +307,7 @@ class SyncEngine:
         self._obs:  Optional[Observer] = None
         self._thread: Optional[threading.Thread] = None
         self._running   = False
-        self._folder_cache: dict[str, Optional[int]] = {}
+        self._folder_cache: Dict[str, Optional[int]] = {}
         self._last_sync = datetime.now(timezone.utc)
         self._hash_store = HashStore(HASH_DB_PATH)
 
@@ -953,6 +1011,8 @@ class TrayApp:
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    _install_crash_handlers()
+
     # No Windows como exe congelado: esconde a janela de console
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         ctypes.windll.user32.ShowWindow(
@@ -970,4 +1030,9 @@ if __name__ == "__main__":
         ],
     )
 
-    TrayApp().run()
+    try:
+        TrayApp().run()
+    except Exception:
+        logging.getLogger("crash").exception("Falha fatal no startup")
+        _write_crash_log(*sys.exc_info())
+        raise

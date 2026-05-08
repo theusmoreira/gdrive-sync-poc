@@ -88,26 +88,6 @@ services:
       - api
 
   # ── Watcher: monitora pasta local e sincroniza ─────────────────────────────
-  watcher:
-    build: ./watcher
-    container_name: gdrive_watcher
-    environment:
-      API_URL: http://api:8000
-      WATCH_DIR: /watch
-      CHUNK_SIZE_MB: "5"
-    volumes:
-      - watch_folder:/watch   # pasta local sincronizada
-      - ./watcher:/app        # hot-reload
-    depends_on:
-      - api
-
 volumes:
   minio_data:
   postgres_data:
-  watch_folder:
-    # Para apontar para uma pasta real na sua máquina, troque por:
-    # driver: local
-    # driver_opts:
-    #   type: none
-    #   o: bind
-    #   device: /Users/voce/gdrive-sync  ← sua pasta local
