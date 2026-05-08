@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller artifacts
+*.spec
+!watcher/*.spec
+*.toc
+*.pkg
+*.pyz
+*.manifest
+warn-*.txt
+xref-*.html
+base_library.zip
+
+# Local data
+sqlite_data/*.db
+sqlite_data/*.sqlite
+sqlite_data/*.sqlite3
+
+# IDE / local tooling
+.vscode/
+.idea/
+.claude/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Project-specific generated files
+watcher/build/
+watcher/dist/
+*.tar.gz
